@@ -44,7 +44,7 @@ except ImportError:
     load_dotenv = None
 
 
-__version__ = "1.0.3"
+__version__ = "1.0.4"
 
 DEVICES_FILE = ".devices"
 ENV_KEY = "panos-tool"

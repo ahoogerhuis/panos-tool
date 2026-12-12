@@ -1,6 +1,6 @@
 # panos-tool
 
-A command-line tool for managing PAN-OS firmware and GlobalProtect client software on Palo Alto firewalls via the XML API. Tested on PAN-OS 11.2.x and 12.1.x. Work in progress.
+A command-line tool for managing PAN-OS firmware and GlobalProtect client software on Palo Alto firewalls via the XML API. Tested on PAN-OS 11.2, 12.1 and 12.2.
 
 No Panorama support — written for environments with individual firewalls managed directly.
 
@@ -37,13 +37,15 @@ Authenticate with `-u`. Fetch an API key once (you're prompted for the password)
 ./panos-tool.py firewall.example.com --list-downloaded-versions -u admin
 ```
 
-The key is stored per device and user in `.apikey-<hostname>@<user>` and used automatically whenever you pass the same `-u`, until it expires or is revoked. No password is kept on disk. Without `-u`, a device with no key for `PANOS_USERNAME` uses the key stored for one other user, as that user (see "A different user for one device" in [setup.md](setup.md)).
+The key is stored per device and user in `.apikey-<hostname>@<user>` and used automatically whenever you pass the same `-u`, until it expires or is revoked. No password is kept on disk.
 
-**Upgrading to 1.0.2:** hostnames are used in lower case, without a trailing dot, so key files and pending-reboot markers stored under an upper-case name (`.apikey-FW1.example.com@admin`) are no longer found. Fetch those keys again with `--fetch-key`, and remove the old upper-case files. To list them, and for a pending reboot under such a name, see "Upgrading to 1.0.2" in [setup.md](setup.md).
+## Coming from an earlier version
 
-**Upgrading to 1.0.1:** key files used to be named `.apikey-<hostname>-<user>`. Those are no longer read: delete them and fetch the keys again with `--fetch-key`. To list them: `find . -maxdepth 1 -name '.apikey-*' ! -name '*@*'`.
+Key files are named `.apikey-<hostname>@<user>`, with the hostname in lower case and without a trailing dot. Earlier versions named them `.apikey-<hostname>-<user>`, or kept the hostname as typed, upper case included; those files are no longer read. Delete the old `.apikey-*` files and run `--fetch-key` again. [setup.md](setup.md#6-api-keys) has the details: how to list the [old key file names](setup.md#upgrading-to-101-key-file-names) and the [files under an upper-case hostname](setup.md#upgrading-to-102-hostnames-in-lower-case), and what to do with a pending reboot marked under one.
 
-Or put credentials in `.env` and leave off `-u`:
+## Usage
+
+To leave off `-u`, put credentials in `.env`:
 
 ```bash
 cp .env.sample .env
@@ -59,6 +61,8 @@ Runs against multiple devices with a comma-separated list or a `.devices` file:
 ./panos-tool.py --list-downloaded-versions fw1.example.com,fw2.example.com
 ./panos-tool.py --list-downloaded-versions --all-devices
 ```
+
+**Before you change anything:** there is no dry run. Before deleting or installing, list what's on the device with `--list-downloaded-versions` and check what's staged for the next reboot with `--show-pending`.
 
 Clean up old firmware in bulk:
 
@@ -88,3 +92,5 @@ Python 3.10+, `requests`, `python-dotenv`, `defusedxml`. See `requirements.txt`.
 ## License
 
 GPL-3.0 — see [LICENSE](LICENSE).
+
+Not affiliated with or endorsed by Palo Alto Networks. PAN-OS and GlobalProtect are trademarks of Palo Alto Networks, Inc.
