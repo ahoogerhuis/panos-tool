@@ -7,8 +7,13 @@
 # Stored per-device API keys
 .apikey-*
 
-# Debug log - may contain sensitive SSH dialogue
+# Debug log - may contain sensitive API dialogue
 debug.log
+
+# Runtime state written by --automatic / --reboot-pending: pending-reboot
+# markers and per-device locks (including a reclaimed lock's .stale-* rename)
+.automatic-pending-reboot-*
+.automatic-lock-*
 
 # Python
 __pycache__/
