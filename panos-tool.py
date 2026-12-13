@@ -44,7 +44,7 @@ except ImportError:
     load_dotenv = None
 
 
-__version__ = "1.0.5"
+__version__ = "1.0.6"
 
 DEVICES_FILE = ".devices"
 ENV_KEY = "panos-tool"
@@ -1130,23 +1130,46 @@ def has_dependents_of_base(base_version: str, versions: list[dict]) -> list[str]
             if v["version"] != base_version and v["version"].startswith(series)]
 
 
+DELETE_ATTEMPTS = 3  # delete calls per version at most, while the device still lists it after a success answer
+
+
 def delete_firmware(hostname: str, api_key: str, version: str) -> bool:
+    """Delete one version and check that it's gone. PAN-OS can answer a
+    delete with success and still list the version as downloaded (deleting
+    an image pushed from Panorama sometimes takes two rounds), so after each
+    success answer the software info is read again, with the same request
+    as get_downloaded_firmware(). Still listed (downloaded): the delete is
+    sent again, DELETE_ATTEMPTS calls in all. True once the version is no
+    longer listed, with the number of calls on the success line when it took
+    more than one. False when PAN-OS answers a delete with an error (not
+    retried), when no answer comes, when the version is still listed after
+    the last call, or when the software info can't be read afterwards (then
+    no further delete is sent)."""
     params = {
         "type": "op",
         "cmd": f"<delete><software><version>{version}</version></software></delete>",
     }
-    r = api_get(hostname, params, timeout=30, api_key=api_key)
-    if r is None:
-        return False
-    root = parse_response(hostname, r)
-    if root is None:
-        return False
-    if root.attrib.get("status") != "success":
-        msg = response_msg(root)
-        print(f"    [ERROR] Delete failed for {version}: {msg}")
-        return False
-    print(f"    [✓] Successfully deleted PAN-OS {version}")
-    return True
+    for attempt in range(1, DELETE_ATTEMPTS + 1):
+        r = api_get(hostname, params, timeout=30, api_key=api_key)
+        if r is None:
+            return False
+        root = parse_response(hostname, r)
+        if root is None:
+            return False
+        if root.attrib.get("status") != "success":
+            msg = response_msg(root)
+            print(f"    [ERROR] Delete failed for {version}: {msg}")
+            return False
+        listed = get_downloaded_firmware(hostname, api_key)
+        if listed is None:
+            print(f"    [✗] PAN-OS {version} deleted, but could not confirm: the software list couldn't be "
+                  f"read afterwards.")
+            return False
+        if not any(v["version"] == version for v in listed):
+            print(f"    [✓] Successfully deleted PAN-OS {version}" + (f" ({attempt} attempts)" if attempt > 1 else ""))
+            return True
+    print(f"    [✗] The device still lists PAN-OS {version} after {DELETE_ATTEMPTS} deletes — not deleted.")
+    return False
 
 
 def deletion_guard(hostname: str, api_key: str,
@@ -1931,6 +1954,15 @@ def activate_gp_client_software(hostname: str, api_key: str, version: str) -> bo
 # Display
 # ---------------------------------------------------------------------------
 
+def has_details(version: dict) -> bool:
+    """False for a version the device lists without details: no file name
+    (PAN-OS sends "(null)" or nothing, which _parse_firmware_entries() makes
+    ""), and with it no size or checksum, as for images pushed to the device
+    from Panorama. Only the list shows such a version differently; it is
+    present on the device like any other."""
+    return bool(version["filename"])
+
+
 def print_firmware_table(versions: list[dict]) -> None:
     if not versions:
         print("  [INFO] No firmware versions are currently downloaded on this device.")
@@ -1951,10 +1983,17 @@ def print_firmware_table(versions: list[dict]) -> None:
         latest_flag    = "YES" if v["latest"].lower() == "yes" else "no"
         base_flag      = "YES" if v["release-type"].lower() == "base" else "no"
         preferred_flag = "YES" if v["release-type"].lower() == "preferred" else "no"
-        print(f"  {v['version']:<18} {format_size(v['size']):<10} {current_flag:<10} {latest_flag:<8} {base_flag:<6} {preferred_flag:<11} {v['filename']}")
+        if has_details(v):
+            size, filename = format_size(v["size"]), v["filename"]
+        else:
+            size, filename = "—", "(no details from device)"
+        print(f"  {v['version']:<18} {size:<10} {current_flag:<10} {latest_flag:<8} {base_flag:<6} {preferred_flag:<11} {filename}")
     base_vers      = [v["version"] for v in versions if v["release-type"].lower() == "base"]
     preferred_vers = [v["version"] for v in versions if v["release-type"].lower() == "preferred"]
+    without_details = sum(1 for v in versions if not has_details(v))
     print(f"  Total downloaded: {len(versions)} version(s)", end="")
+    if without_details:
+        print(f", {without_details} without details", end="")
     if base_vers:
         print(f"  —  Base: {', '.join(base_vers)}", end="")
     if preferred_vers:
@@ -2165,21 +2204,32 @@ def find_hop_candidate(current_version: str, versions: list[dict], min_age_days:
     return candidates[-1][1]
 
 
+def parse_released_on(released: str) -> datetime.datetime | None:
+    """A version's released-on timestamp as an aware UTC datetime, or None
+    when it doesn't parse. PAN-OS writes it as "2026/07/06 16:01:08", and
+    some devices add fractional seconds ("2026/07/06 16:01:08.284090").
+    An image pushed from Panorama has "Unknown"; that, an empty value and
+    anything else give None. PAN-OS reports released-on in UTC — verified
+    by comparing output across devices with no timezone configured, CEST,
+    and EEST, all of which returned identical timestamps for the same
+    catalog entries."""
+    for fmt in ("%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M:%S.%f"):
+        try:
+            return datetime.datetime.strptime(released, fmt).replace(tzinfo=datetime.timezone.utc)
+        except (ValueError, TypeError):
+            continue
+    return None
+
+
 def is_baked_long_enough(released: str, min_age_days: int) -> bool:
     """Return True if a version's released-on timestamp is at least
-    min_age_days old. PAN-OS reports released-on in UTC — verified by
-    comparing output across devices with no timezone configured, CEST,
-    and EEST, all of which returned identical timestamps for the same
-    catalog entries — so this compares against UTC now, not local time,
-    to avoid an error of up to the host's UTC offset on a gate that
-    decides whether firmware installs itself automatically. False on an
-    unparseable/empty timestamp — treat unknown release date as not yet
-    baked, never as automatically ready."""
-    try:
-        released_dt = datetime.datetime.strptime(
-            released, "%Y/%m/%d %H:%M:%S"
-        ).replace(tzinfo=datetime.timezone.utc)
-    except ValueError:
+    min_age_days old. This compares against UTC now, not local time (see
+    parse_released_on()), to avoid an error of up to the host's UTC offset
+    on a gate that decides whether firmware installs itself automatically.
+    False when the timestamp doesn't parse — an unknown release date is
+    never automatically ready."""
+    released_dt = parse_released_on(released)
+    if released_dt is None:
         return False
     return (datetime.datetime.now(datetime.timezone.utc) - released_dt).days >= min_age_days
 
@@ -2614,16 +2664,22 @@ def run_automatic(devices: list[str], username: str, get_password) -> None:
                 continue
             if next_hotfix is None and newest_unbaked is None:
                 print(f"  [*] No newer hotfix available for {current_version}.")
+            elif next_hotfix is None and parse_released_on(newest_unbaked["released"]) is None:
+                print(f"  [*] Newer hotfix {newest_unbaked['version']} found, but its release date is unknown "
+                      f"(released-on {newest_unbaked['released']!r}) — not installing it automatically.")
             elif next_hotfix is None:
                 print(f"  [*] Newer hotfix {newest_unbaked['version']} found but not baked "
-                      f"{min_age_days}+ day(s) yet (released {newest_unbaked['released'] or 'unknown'}).")
+                      f"{min_age_days}+ day(s) yet (released {newest_unbaked['released']}).")
             else:
                 target = next_hotfix["version"]
                 if hop is not None:
                     print(f"  [*] Hopping trains: {current_version} → {target} (released "
-                          f"{hop['released'] or 'unknown'}; PANOS_AUTOMATIC_HOP_MIN_HOTFIX={hop_min_hotfix}).")
-                if newest_unbaked is not None:
-                    print(f"  [*] {newest_unbaked['version']} (released {newest_unbaked['released'] or 'unknown'}) "
+                          f"{hop['released']}; PANOS_AUTOMATIC_HOP_MIN_HOTFIX={hop_min_hotfix}).")
+                if newest_unbaked is not None and parse_released_on(newest_unbaked["released"]) is None:
+                    print(f"  [*] {newest_unbaked['version']}'s release date is unknown (released-on "
+                          f"{newest_unbaked['released']!r}) — installing {target}, the newest baked hotfix.")
+                elif newest_unbaked is not None:
+                    print(f"  [*] {newest_unbaked['version']} (released {newest_unbaked['released']}) "
                           f"isn't baked yet — installing {target}, the newest baked hotfix.")
                 # A target already waiting for a reboot (an earlier run's install
                 # whose poll timed out, or a manual install) counts as installed:

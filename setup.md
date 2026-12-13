@@ -265,6 +265,13 @@ with exit status `2` as if the value were missing.
 ./panos-tool.py --list-downloaded-versions --all-devices
 ```
 
+A version the device lists without details (no file name or size) shows
+`—` for SIZE and `(no details from device)` for FILENAME, and the summary
+counts these (`Total downloaded: 8 version(s), 3 without details`). This is
+typical for images pushed to the device from Panorama. They are on the
+device all the same, and every other action treats them like any other
+downloaded version.
+
 ### Downloading firmware
 
 ```bash
