@@ -791,33 +791,31 @@ the same way, with `--fetch-key -u someuser -p fw1`.
   through a symlink. A key is never written through one ("Debugging" in
   section 5).
 
-### Upgrading to 1.0.2: hostnames in lower case
+### Coming from an earlier version
 
-From 1.0.2 on, key files, locks and pending-reboot markers are named after
-the hostname in lower case, without a trailing dot ("Device List" in
-section 3). A file stored under a hostname with an upper-case letter or a
-trailing dot (`.apikey-FW1.example.com@admin`) is no longer found and isn't
-renamed. Fetch those keys again with `--fetch-key`, and delete the old
-files. A pending-reboot marker under such a name is no longer seen by
-`--reboot-pending`: rename it to the lower-case name, or reboot that device
-by hand. To list them:
+Key files are named `.apikey-<hostname>@<user>`; earlier versions named
+them `.apikey-<hostname>-<user>`. Old files without an `@` are no longer
+read, and aren't renamed. Delete them and fetch the keys again with
+`--fetch-key`. Until then, a run with a password available fetches a new
+key for `PANOS_USERNAME` as usual, and a device you use as another user
+needs `--fetch-key -u <user> -p <hostname>` again. To list the old files:
+
+```bash
+find . -maxdepth 1 -name '.apikey-*' ! -name '*@*'
+```
+
+Key files, locks and pending-reboot markers are named after the hostname in
+lower case, without a trailing dot ("Device List" in section 3); earlier
+versions kept the hostname as typed. A file stored under a hostname with an
+upper-case letter or a trailing dot (`.apikey-FW1.example.com@admin`) is no
+longer found and isn't renamed. Fetch those keys again with `--fetch-key`,
+and delete the old files. A pending-reboot marker under such a name is no
+longer seen by `--reboot-pending`: rename it to the lower-case name, or
+reboot that device by hand. To list them:
 
 ```bash
 find . -maxdepth 1 \( -name '.apikey-*[[:upper:]]*@*' -o -name '.apikey-*.@*' \
     -o -name '.automatic-pending-reboot-*[[:upper:]]*' -o -name '.automatic-pending-reboot-*.' \)
-```
-
-### Upgrading to 1.0.1: key file names
-
-Key files are named `.apikey-<hostname>@<user>` from 1.0.1 on; they were
-`.apikey-<hostname>-<user>`. Old files without an `@` are no longer read,
-and aren't renamed. Delete them and fetch the keys again with `--fetch-key`.
-Until then, a run with a password available fetches a new key for
-`PANOS_USERNAME` as usual, and a device you use as another user needs
-`--fetch-key -u <user> -p <hostname>` again. To list the old files:
-
-```bash
-find . -maxdepth 1 -name '.apikey-*' ! -name '*@*'
 ```
 
 Three rejected logins in a row stop the run, so a wrong password can't lock

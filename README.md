@@ -41,7 +41,7 @@ The key is stored per device and user in `.apikey-<hostname>@<user>` and used au
 
 ## Coming from an earlier version
 
-Key files are named `.apikey-<hostname>@<user>`, with the hostname in lower case and without a trailing dot. Earlier versions named them `.apikey-<hostname>-<user>`, or kept the hostname as typed, upper case included; those files are no longer read. Delete the old `.apikey-*` files and run `--fetch-key` again. [setup.md](setup.md#6-api-keys) has the details: how to list the [old key file names](setup.md#upgrading-to-101-key-file-names) and the [files under an upper-case hostname](setup.md#upgrading-to-102-hostnames-in-lower-case), and what to do with a pending reboot marked under one.
+Key files are named `.apikey-<hostname>@<user>`, with the hostname in lower case and without a trailing dot. Earlier versions named them `.apikey-<hostname>-<user>`, or kept the hostname as typed, upper case included; those files are no longer read. Delete the old `.apikey-*` files and run `--fetch-key` again. [setup.md](setup.md#coming-from-an-earlier-version) has the details: how to list the old key file names and the files under an upper-case hostname, and what to do with a pending reboot marked under one.
 
 ## Usage
 

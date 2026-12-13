@@ -44,7 +44,7 @@ except ImportError:
     load_dotenv = None
 
 
-__version__ = "1.0.4"
+__version__ = "1.0.5"
 
 DEVICES_FILE = ".devices"
 ENV_KEY = "panos-tool"
@@ -1213,16 +1213,23 @@ def base_in_use(base_version: str, kept: dict[str, list[str]]) -> str | None:
 
 def process_deletion_candidates(hostname: str, api_key: str, candidates: list[str],
                                  versions: list[dict], downloaded_versions: set[str],
-                                 kept: dict[str, list[str]], explicit: bool = False) -> tuple[int, int, int]:
+                                 kept: dict[str, list[str]], explicit: bool = False,
+                                 matched: bool = False) -> tuple[int, int, int]:
     """Delete each candidate version, except one deletion_guard() keeps (kept)
     or that isn't downloaded, saying why it skips it. With explicit
     (--delete, which names its versions), a base version is deleted when it
     is unused: no partition row's version is in its release (base_in_use())
-    and no downloaded version (versions) depends on it. Returns
+    and no downloaded version (versions) depends on it. With matched
+    (--delete-lt-version and --delete-wc-version, whose candidates are every
+    downloaded version that matches, base versions included), a kept base
+    version is skipped for one reason: running, pending or its partition
+    when it has one, otherwise base, with how to remove it. Returns
     (succeeded, failed, skipped) counts."""
     succeeded, failed, skipped = 0, 0, 0
     for version in candidates:
         reasons = kept.get(version, [])
+        if matched and "base" in reasons and len(reasons) > 1:
+            reasons = [r for r in reasons if r != "base"]
         if "running" in reasons:
             print(f"    [SKIP] {version} is the currently running version — cannot delete.")
             skipped += 1
@@ -1234,6 +1241,10 @@ def process_deletion_candidates(hostname: str, api_key: str, candidates: list[st
             skipped += 1
         elif reasons == ["base"] and explicit and (use := base_in_use(version, kept)):
             print(f"    [SKIP] {version} is a base version in use ({use}) — not deleting it.")
+            skipped += 1
+        elif reasons == ["base"] and matched:
+            print(f"    [SKIP] {version} is kept (base) — not deleting it; remove it with "
+                  f"--delete {version} if nothing uses it.")
             skipped += 1
         elif reasons == ["base"] and (dependents := has_dependents_of_base(version, versions)):
             print(f"    [SKIP] {version} is a base version required by: {', '.join(dependents)} — delete dependents first.")
@@ -1261,7 +1272,9 @@ def prune_hotfix_train(hostname: str, api_key: str, versions: list[dict],
     release of another type (e.g. 12.2.4, Feature) is pruned like its
     hotfixes. protect_version additionally shields a version this run just
     installed but hasn't rebooted into yet, since its `current` flag won't
-    flip until reboot."""
+    flip until reboot: when it is beyond keep_count it is skipped as waiting
+    for a reboot, and when it is the only candidate the partition status
+    isn't read."""
     try:
         current_triple = parse_version(current_version)[:3]
     except ValueError:
@@ -1278,17 +1291,23 @@ def prune_hotfix_train(hostname: str, api_key: str, versions: list[dict],
     train.sort(key=parse_version)
     if len(train) <= keep_count:
         return
-    candidates = [v for v in train[:-keep_count] if v != protect_version]
+    candidates = train[:-keep_count]
     if not candidates:
         return
     major, minor, maint = current_triple
     print(f"  [*] Pruning hotfix train {major}.{minor}.{maint} — keeping "
           f"{keep_count} most recent, {len(candidates)} candidate(s) for deletion.")
-    guard = deletion_guard(hostname, api_key, versions)
-    if guard is None:
-        return
+    if candidates == [protect_version]:
+        kept: dict[str, list[str]] = {}
+    else:
+        guard = deletion_guard(hostname, api_key, versions)
+        if guard is None:
+            return
+        kept = guard[0]
+    if protect_version in candidates:
+        kept[protect_version] = ["pending"]
     succeeded, failed, skipped = process_deletion_candidates(
-        hostname, api_key, candidates, versions, downloaded_versions, guard[0]
+        hostname, api_key, candidates, versions, downloaded_versions, kept
     )
     print(f"  Pruning complete — Succeeded: {succeeded}  Failed: {failed}  Skipped: {skipped}")
     if failed:
@@ -3116,21 +3135,27 @@ def run_delete_lt_version(args: argparse.Namespace, devices: list[str], username
                   f"with a malformed version string.")
         downloaded_versions = {v["version"] for v in versions}
         candidates = sorted(
-            {v["version"] for v in versions
-             if v["release-type"].lower() != "base" and version_lt(v["version"], threshold)},
+            {v["version"] for v in versions if version_lt(v["version"], threshold)},
             key=parse_version
         )
         if not candidates:
             print(f"  [INFO] No downloaded non-base versions older than {threshold}.")
             print()
             continue
-        guard = deletion_guard(hostname, api_key, versions)
-        if guard is None:
-            continue
-        print(f"  Deletion candidates (< {threshold}): {', '.join(candidates)}")
+        if all(is_base_version(version, versions) for version in candidates):
+            # Base versions are never deleted here, so the partition status
+            # isn't read: the software list says which one is running
+            kept = {v["version"]: ["running" if v["current"].lower() == "yes" else "base"] for v in versions}
+            print(f"  [INFO] Every downloaded version older than {threshold} is kept — nothing to delete.")
+        else:
+            guard = deletion_guard(hostname, api_key, versions)
+            if guard is None:
+                continue
+            kept = guard[0]
+            print(f"  Deletion candidates (< {threshold}): {', '.join(candidates)}")
         print(f"  {'-'*66}")
         succeeded, failed, skipped = process_deletion_candidates(
-            hostname, api_key, candidates, versions, downloaded_versions, guard[0]
+            hostname, api_key, candidates, versions, downloaded_versions, kept, matched=True
         )
         print(f"  Deletion complete — Succeeded: {succeeded}  Failed: {failed}  Skipped: {skipped}")
         if failed:
@@ -3163,21 +3188,27 @@ def run_delete_wc_version(args: argparse.Namespace, devices: list[str], username
                   f"with a malformed version string.")
         downloaded_versions = {v["version"] for v in versions}
         candidates = sorted(
-            {v["version"] for v in versions
-             if v["release-type"].lower() != "base" and fnmatch.fnmatch(v["version"], pattern)},
+            {v["version"] for v in versions if fnmatch.fnmatch(v["version"], pattern)},
             key=parse_version
         )
         if not candidates:
             print(f"  [INFO] No downloaded non-base versions matching '{pattern}'.")
             print()
             continue
-        guard = deletion_guard(hostname, api_key, versions)
-        if guard is None:
-            continue
-        print(f"  Deletion candidates ({pattern}): {', '.join(candidates)}")
+        if all(is_base_version(version, versions) for version in candidates):
+            # Base versions are never deleted here, so the partition status
+            # isn't read: the software list says which one is running
+            kept = {v["version"]: ["running" if v["current"].lower() == "yes" else "base"] for v in versions}
+            print(f"  [INFO] Every downloaded version matching '{pattern}' is kept — nothing to delete.")
+        else:
+            guard = deletion_guard(hostname, api_key, versions)
+            if guard is None:
+                continue
+            kept = guard[0]
+            print(f"  Deletion candidates ({pattern}): {', '.join(candidates)}")
         print(f"  {'-'*66}")
         succeeded, failed, skipped = process_deletion_candidates(
-            hostname, api_key, candidates, versions, downloaded_versions, guard[0]
+            hostname, api_key, candidates, versions, downloaded_versions, kept, matched=True
         )
         print(f"  Deletion complete — Succeeded: {succeeded}  Failed: {failed}  Skipped: {skipped}")
         if failed:
@@ -3620,7 +3651,7 @@ def main():
              "PANOS_API_KEY_MIN_REMAINING renew it early (see setup.md). Without -u, a device "
              "with no key for PANOS_USERNAME uses the key stored for one other user, as that "
              "user, never renewed with the password: fetch it with --fetch-key -u USER -p HOST. "
-             "Key files named .apikey-<hostname>-<user> (before 1.0.1) are no longer read."
+             "Older key file names (.apikey-<hostname>-<user>) are no longer read."
     )
     add_option(
         "--refresh-licenses", action="store_true",
