@@ -844,7 +844,11 @@ lifetime (2026-11-03):
   extend it.
 - An expired key gets HTTP 403 "API Error: Credential Expired: XXXX...XXXX
   has expired." (the first and last four characters of the key), not
-  "Invalid Credential".
+  "Invalid Credential". PAN-OS 12.2.4-h5 has been seen to word it "API
+  Error: Invalid Credential - Credential expired." instead. The script
+  takes any 403 whose message contains "credential expired", in any case,
+  as an expired key, so it knows both. Where this document says "Credential
+  Expired", it means either.
 - No API response says when a key expires, so the script can't read the
   lifetime from the device.
 - A new key needs the password. A key can't be used to get its own

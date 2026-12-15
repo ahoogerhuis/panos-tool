@@ -44,7 +44,7 @@ except ImportError:
     load_dotenv = None
 
 
-__version__ = "1.0.6"
+__version__ = "1.0.7"
 
 DEVICES_FILE = ".devices"
 ENV_KEY = "panos-tool"
@@ -166,7 +166,7 @@ def _send_api_request(hostname: str, send, return_rejected: bool) -> requests.Re
     api_get() and api_post() share: a redirect is refused, an HTTP 403 is
     reported, and any other HTTP error or request exception prints why
     and returns None. A 403 then returns None too, unless return_rejected.
-    A "Credential Expired" 403 is counted in _key_events."""
+    A 403 for an expired key (classify_rejection()) is counted in _key_events."""
     global _key_events
     try:
         r = send()
@@ -175,7 +175,7 @@ def _send_api_request(hostname: str, send, return_rejected: bool) -> requests.Re
             return None
         if r.status_code == 403:
             print(f"  [ERROR] {hostname} refused the request (HTTP 403: {r.reason}).")
-            if rejection_msg(r).startswith(CREDENTIAL_EXPIRED):
+            if classify_rejection(rejection_msg(r)) == "expired":
                 _key_events += 1
         else:
             r.raise_for_status()
@@ -210,9 +210,10 @@ def api_get(hostname: str, params: dict, timeout: int = 30, api_key: str | None 
     return_rejected=True, for callers that must tell it apart.
 
     API key expiry: a key replaced earlier in the run is sent as its
-    replacement (_renewed_keys). If the device answers "Credential
-    Expired", renew_expired_key() replaces the key, at most once per device
-    per run, and the request is sent once more with the new key. An expired
+    replacement (_renewed_keys). If the device answers that the key has
+    expired (classify_rejection()), renew_expired_key() replaces the key,
+    at most once per device per run, and the request is sent once more
+    with the new key. An expired
     key that couldn't be replaced is not sent again: None, without a
     request. renew_expired=False (the key check in resolve_api_key(), which
     handles an expired key itself) sends the key as given, once."""
@@ -232,7 +233,7 @@ def api_get(hostname: str, params: dict, timeout: int = 30, api_key: str | None 
                                  allow_redirects=False),
             True)
         if not (renew_expired and api_key and r is not None and r.status_code == 403
-                and rejection_msg(r).startswith(CREDENTIAL_EXPIRED)):
+                and classify_rejection(rejection_msg(r)) == "expired"):
             break
         api_key = renew_expired_key(hostname, api_key)
         if api_key is None:
@@ -311,19 +312,37 @@ def rejection_msg(r: requests.Response) -> str:
 INVALID_CREDENTIAL = "API Error: Invalid Credential"
 # - a valid key while a device with an API key certificate configured boots:
 KEY_CERTIFICATE_NOT_CONFIGURED = "API Error: API Key Certificate Not Configured"
-# - an expired key, from a device that is up: <msg>API Error: Credential Expired: XXXX...XXXX has
-#   expired.</msg>, matched by its start
-CREDENTIAL_EXPIRED = "API Error: Credential Expired"
+# - an expired key, from a device that is up, in one of two wordings:
+#   <msg>API Error: Credential Expired: XXXX...XXXX has expired.</msg> (the key's first and last
+#   four characters), seen on PAN-OS 12.2.4-h1, and
+#   <msg>API Error: Invalid Credential - Credential expired.</msg>, seen on PAN-OS 12.2.4-h5.
+#   Any message holding this phrase, in any case and anywhere, is an expired key (classify_rejection()).
+CREDENTIAL_EXPIRED = "credential expired"
 # The two a booting device answers. While a reboot is being confirmed (--reboot-pending's phase 2)
 # and during --yolo-next-hotfix's wait, both mean "not back yet": the key is kept, with no keygen.
 BOOT_REFUSALS = (INVALID_CREDENTIAL, KEY_CERTIFICATE_NOT_CONFIGURED)
+
+
+def classify_rejection(msg: str, confirming: bool = False) -> str:
+    """What a 403's <msg> (rejection_msg()) says about the key, the one
+    rule for every place that handles one: "expired" if it contains
+    CREDENTIAL_EXPIRED, in any case and anywhere, checked first, since one
+    wording of it also starts with INVALID_CREDENTIAL; "refused" if it is
+    exactly INVALID_CREDENTIAL, or, while a reboot is being confirmed
+    (confirming), either of BOOT_REFUSALS; "other" for anything else (e.g.
+    a role not allowed the request)."""
+    if CREDENTIAL_EXPIRED in msg.lower():
+        return "expired"
+    if msg == INVALID_CREDENTIAL or (confirming and msg in BOOT_REFUSALS):
+        return "refused"
+    return "other"
 
 _renewed_keys: dict[str, str] = {}   # old key -> the key that replaced it this run
 _dead_keys: set[str] = set()         # expired keys that couldn't be replaced: never sent again
 _renewed_mid_task: set[str] = set()  # devices whose key renew_expired_key() replaced this run
 _key_sources: dict = {}              # hostname -> (username, password_fn, key file), from resolve_api_key()
 _early_renewal_warned: set[str] = set()
-_key_events = 0                      # "Credential Expired" answers and key renewals so far
+_key_events = 0                      # expired-key answers and key renewals so far
 DISCOVER_KEY_USERS = False           # no -u: a device may use a key stored for another user
 OTHER_USER = False                   # -u names a user other than PANOS_USERNAME: PANOS_PASSWORD isn't theirs
 _found_key_users: set[str] = set()   # devices using a key found that way, never renewed with a password
@@ -395,10 +414,10 @@ def confirming_reboot(password_fn) -> bool:
     either of BOOT_REFUSALS, "API Error: Invalid Credential" or "API Error:
     API Key Certificate Not Configured" (what a booting device answers to a
     valid key for a minute or two), is kept, with no keygen, and so is
-    a missing key; there is no early renewal by age. Only an explicit "API
-    Error: Credential Expired", from a device that is up, is renewed with the
-    password, and a renewal that fails doesn't count towards
-    MAX_CONSECUTIVE_AUTH_FAILURES."""
+    a missing key; there is no early renewal by age. Only a key the device
+    says has expired (classify_rejection()), which only a device that is up
+    answers, is renewed with the password, and a renewal that fails
+    doesn't count towards MAX_CONSECUTIVE_AUTH_FAILURES."""
     return getattr(password_fn, "confirming_reboot", False)
 
 
@@ -817,7 +836,7 @@ def replace_api_key(hostname: str, username: str, password: str, old_key: str,
 
 
 def renew_expired_key(hostname: str, old_key: str) -> str | None:
-    """A request made while working on hostname got "Credential Expired".
+    """A request made while working on hostname got an expired-key 403.
     With a password, and if this run hasn't replaced hostname's key
     this way before, fetch a new key (the old one to <file>.stale) and
     return it, for the request to be repeated. Otherwise print why not and
@@ -937,12 +956,13 @@ def resolve_api_key(hostname: str, username: str, password_fn, early_password_fn
     booting device gives, is treated as "Invalid Credential" is: the
     key is kept, with no keygen, and the device waits.
 
-    An expired key (<msg> "API Error: Credential Expired: ...") is
-    rejected the same way, with a warning that names the expiry. Before
-    the check, a key file older than half of PANOS_API_KEY_LIFETIME is
-    replaced if a password is available (renew_old_api_key(), which asks
-    early_password_fn, by default password_fn). password_fn is kept for
-    renewing hostname's key mid-task (renew_expired_key()).
+    An expired key (a <msg> holding "credential expired", in any case:
+    classify_rejection()) is rejected the same way, with a warning that
+    names the expiry. Before the check, a key file older than half of
+    PANOS_API_KEY_LIFETIME is replaced if a password is available
+    (renew_old_api_key(), which asks early_password_fn, by default
+    password_fn). password_fn is kept for renewing hostname's key
+    mid-task (renew_expired_key()).
 
     Without -u (DISCOVER_KEY_USERS) and with discover, if username has no
     key file for hostname, a key stored for one other user is used as that
@@ -979,16 +999,16 @@ def resolve_api_key(hostname: str, username: str, password_fn, early_password_fn
             print(f"  [*] Using stored API key from {path}")
             return stored
         msg = rejection_msg(r)
-        expired = msg.startswith(CREDENTIAL_EXPIRED)
         # While a reboot is being confirmed, both boot wordings mean "not back yet"
         confirming = confirming_reboot(password_fn)
-        refused = msg == INVALID_CREDENTIAL or (confirming and msg in BOOT_REFUSALS)
+        kind = classify_rejection(msg, confirming)
+        expired, refused = kind == "expired", kind == "refused"
         if not refused and not expired:
             print(f"  [WARN] {hostname} refused the key check (HTTP 403: {msg or r.reason}); "
                   f"keeping {path} and using the stored key.")
             return stored
         refusal = msg.removeprefix("API Error: ")  # "Invalid Credential" or "API Key Certificate Not Configured"
-        # While a reboot is being confirmed, only an explicit "Credential Expired" is renewed
+        # While a reboot is being confirmed, only an expired key is renewed
         password = "" if confirming and not expired else password_fn()
         if advice := renew_by_hand(hostname, password):
             if expired:
@@ -1382,7 +1402,7 @@ def _poll_firmware_job(hostname: str, api_key: str, job_id: str, *, max_attempts
             print(f"  [WARNING] Lost connection while polling job {job_id} — retrying ...")
             continue
         if pr.status_code == 403:
-            if rejection_msg(pr).startswith(CREDENTIAL_EXPIRED):
+            if classify_rejection(rejection_msg(pr)) == "expired":
                 print(f"  [ERROR] {hostname}: the API key expired during job {job_id}; the device may still "
                       f"be running it — check with --show-pending.")
             else:
@@ -2799,10 +2819,10 @@ def run_reboot_pending(devices: list[str], username: str, get_password) -> None:
                 # shown only if the reboot is confirmed, the grace period is
                 # past, a device failure was recorded, or under --debug.
                 # _device_work_failed is cleared around them to see whether
-                # they record one, then restored. A "Credential Expired"
-                # answer or a key renewal is always shown: a booting
-                # device answers "Invalid Credential" or "API Key Certificate
-                # Not Configured" (BOOT_REFUSALS), never that.
+                # they record one, then restored. An expired-key answer
+                # (classify_rejection()) or a key renewal is always shown: a
+                # booting device answers "Invalid Credential" or "API Key
+                # Certificate Not Configured" (BOOT_REFUSALS), never that.
                 failed_before, _device_work_failed = _device_work_failed, False
                 key_events_before = _key_events
                 captured = io.StringIO()
@@ -2810,7 +2830,7 @@ def run_reboot_pending(devices: list[str], username: str, get_password) -> None:
                     with contextlib.redirect_stdout(captured):
                         # No keygen for a refused or missing key while confirming: a booting device
                         # refuses the key ("Invalid Credential" or "API Key Certificate Not Configured")
-                        # and the keygen. An explicit "Credential Expired" is renewed.
+                        # and the keygen. An expired key is renewed.
                         api_key = (resolve_api_key(hostname, username, password_fn_for(get_password, "confirm"))
                                    if reachable else None)
                         confirmed = bool(reachable and api_key
@@ -2968,11 +2988,12 @@ def wait_for_reboot(hostname: str, api_key: str, expected_version: str, sent_at:
     booting device refuses valid keys for a minute or two: any answer short
     of that, a 403 "API Error: Invalid Credential" or "API Error: API Key
     Certificate Not Configured" (BOOT_REFUSALS) included, means "not
-    back yet", with no keygen. A 403 "API Error: Credential Expired" (the
-    device is up) is renewed with the password, once, as everywhere else, and
-    the wait goes on with the new key; a renewal that fails doesn't count towards
-    MAX_CONSECUTIVE_AUTH_FAILURES (password_fn_for()'s "confirm"
-    function). Each check prints one line; what the requests print
+    back yet", with no keygen. A 403 saying the key has expired
+    (classify_rejection(); the device is up) is renewed with the password,
+    once, as everywhere else, and the wait goes on with the new key; a
+    renewal that fails doesn't count towards MAX_CONSECUTIVE_AUTH_FAILURES
+    (password_fn_for()'s "confirm" function). Each check prints one line;
+    what the requests print
     is shown under --debug, or when a key expired or was renewed. True once
     the device is back on expected_version; False, with why, when it came
     back on another version or the wait ran out."""
