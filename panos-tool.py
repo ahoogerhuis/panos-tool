@@ -44,7 +44,7 @@ except ImportError:
     load_dotenv = None
 
 
-__version__ = "1.0.7"
+__version__ = "1.0.8"
 
 DEVICES_FILE = ".devices"
 ENV_KEY = "panos-tool"
@@ -128,6 +128,100 @@ def dbg(label: str, content: str) -> None:
             print(f"[ERROR] Could not write {DEBUG_LOG} ({e.strerror or e}) — "
                   f"not logging the API dialogue for the rest of the run.")
             DEBUG_LOG = None
+
+
+# ---------------------------------------------------------------------------
+# Progress lines
+# ---------------------------------------------------------------------------
+
+PROGRESS_MAX_DOTS = 60    # dots on one progress line at most
+MAX_LINE_LENGTH = 100     # a progress line, with its dots and its time, is never longer
+_TIME_WIDTH = len(" (99h 59m)")
+_progress: dict | None = None  # the open progress line, if any (progress_line())
+
+
+def format_duration(seconds: float) -> str:
+    """A measured time as progress and wait lines show it: 47s, 3m 10s, 1h 02m."""
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m {s % 60:02d}s"
+    return f"{s // 3600}h {s // 60 % 60:02d}m"
+
+
+class _EndsProgressLine:
+    """Stands in for sys.stdout and sys.stderr while a progress line is
+    open, so that anything else printed, from anywhere (a lost connection,
+    a refused request, a key renewal, a TLS error), first ends the line
+    (end_progress_line()) instead of landing after its dots."""
+
+    def __init__(self, stream):
+        self.stream = stream
+
+    def write(self, text):
+        if text:
+            end_progress_line()
+        return self.stream.write(text)
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+def progress_line(state, label: str) -> None:
+    """Show one poll's result as label (e.g. "  [*] ... 37% (status: ACT)").
+    If an open line has the same state, this adds a dot to it, flushed at
+    once; a line holds at most PROGRESS_MAX_DOTS dots, fewer where
+    MAX_LINE_LENGTH needs it, and a full one ends with the time so far and
+    goes on in a new line, its label followed by "still". Otherwise the open
+    line ends (end_progress_line()) and label starts a new one, left open.
+    No carriage returns or cursor control, so a terminal, a pipe and a log
+    file read the same. Under --debug, where each poll also prints its
+    request and response, every poll prints label on a line of its own."""
+    global _progress
+    if DEBUG:
+        print(label)
+        return
+    p = _progress
+    if p is not None and p["state"] == state:
+        if p["line_dots"] >= p["max_dots"]:
+            line = p["label"] + " still"
+            p["out"].write(f" ({format_duration(time.monotonic() - p['since'])})\n{line}")
+            p["line_dots"] = 0
+            p["max_dots"] = max(1, min(PROGRESS_MAX_DOTS, MAX_LINE_LENGTH - len(line) - 1 - _TIME_WIDTH))
+        p["out"].write(" ." if p["line_dots"] == 0 else ".")
+        p["out"].flush()
+        p["line_dots"] += 1
+        p["dots"] += 1
+        return
+    end_progress_line()
+    out = sys.stdout
+    while isinstance(out, _EndsProgressLine):
+        out = out.stream
+    out.write(label)
+    out.flush()
+    _progress = {"state": state, "label": label, "since": time.monotonic(), "dots": 0, "line_dots": 0,
+                 "max_dots": max(1, min(PROGRESS_MAX_DOTS, MAX_LINE_LENGTH - len(label) - 1 - _TIME_WIDTH)),
+                 "out": out, "stdout": sys.stdout, "stderr": sys.stderr}
+    sys.stdout, sys.stderr = _EndsProgressLine(out), _EndsProgressLine(sys.stderr)
+    _progress["guards"] = (sys.stdout, sys.stderr)
+
+
+def end_progress_line() -> None:
+    """End the open progress line, if any: with " (<time on its state>)" if
+    it has dots. The one step that runs before anything else is printed:
+    the poll loops call it when the state changes and whenever they end,
+    and every other print goes through it (_EndsProgressLine)."""
+    global _progress
+    p, _progress = _progress, None
+    if p is None:
+        return
+    if sys.stdout is p["guards"][0]:
+        sys.stdout = p["stdout"]
+    if sys.stderr is p["guards"][1]:
+        sys.stderr = p["stderr"]
+    p["out"].write(f" ({format_duration(time.monotonic() - p['since'])})\n" if p["dots"] else "\n")
+    p["out"].flush()
 
 
 # ---------------------------------------------------------------------------
@@ -1387,6 +1481,11 @@ def _poll_firmware_job(hostname: str, api_key: str, job_id: str, *, max_attempts
     is not a lost connection: it prints why polling stops and returns
     ("stopped", "").
 
+    Progress goes through progress_line(): a poll with the same percentage
+    and status as the one before adds a dot to the open line. However the
+    polling ends, the line is ended (end_progress_line()) before anything
+    else is printed.
+
     show_loading_transition prints a distinct message when progress resets
     from 99% to 0% (seen during download, when the file moves into the
     software manager) instead of a plain "0% (status: ...)" line."""
@@ -1402,6 +1501,7 @@ def _poll_firmware_job(hostname: str, api_key: str, job_id: str, *, max_attempts
             print(f"  [WARNING] Lost connection while polling job {job_id} — retrying ...")
             continue
         if pr.status_code == 403:
+            end_progress_line()
             if classify_rejection(rejection_msg(pr)) == "expired":
                 print(f"  [ERROR] {hostname}: the API key expired during job {job_id}; the device may still "
                       f"be running it — check with --show-pending.")
@@ -1419,14 +1519,16 @@ def _poll_firmware_job(hostname: str, api_key: str, job_id: str, *, max_attempts
         progress = (job_el.findtext("progress") or "?").strip() if job_el is not None else "?"
         details  = element_text(job_el.find("details")) if job_el is not None else ""
         if status == "FIN":
+            end_progress_line()
             if result == "OK":
                 return "ok", ""
             return "failed", (details or result or "Unknown error")
         if show_loading_transition and progress == "0" and prev_progress == "99":
-            print(f"  [*] ... loading into software manager (status: {status})")
+            progress_line((progress, status), f"  [*] ... loading into software manager (status: {status})")
         else:
-            print(f"  [*] ... {progress}% (status: {status})")
+            progress_line((progress, status), f"  [*] ... {progress}% (status: {status})")
         prev_progress = progress
+    end_progress_line()
     return "timeout", ""
 
 
@@ -1830,25 +1932,31 @@ def validate_gp_client_version(version: str) -> bool:
     return bool(re.match(r'^\d+\.\d+\.\d+(-c\d+)?$', version))
 
 
-_GP_CLIENT_ENTRY_RE = re.compile(
-    r'^(\S+)\s+(\S+)\s+(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})\s+(yes|no)$'
-)
+# The GlobalProtect client catalog's word for a version that is downloaded (<downloaded>) or the
+# activated one (<current>): "yes", as in the firmware catalog. A device with no client answers
+# "no" in both for every version (seen on PAN-OS 12.2.5); "yes" itself is assumed from firmware's.
+GP_CATALOG_YES = "yes"
 
 
-def _parse_gp_client_entries(result_text: str) -> list[dict]:
-    """Parse the plain-text table returned by GlobalProtect client
-    software `check`/`info` (Version/Size/Released on/Downloaded columns)
-    — a different response shape from firmware's `<sw-updates><entry>` XML
-    structure. Header/separator/blank lines don't match the pattern and
-    are silently skipped."""
-    entries = []
-    for line in result_text.splitlines():
-        m = _GP_CLIENT_ENTRY_RE.match(line.strip())
-        if not m:
-            continue
-        version, size, released, downloaded = m.groups()
-        entries.append({"version": version, "size": size, "released": released, "downloaded": downloaded})
-    return entries
+def _parse_gp_client_entries(root) -> list[dict] | None:
+    """Parse the GlobalProtect client catalog (`info`): <sw-updates>
+    <versions><entry> elements, the shape of the firmware catalog
+    (_parse_firmware_entries()), into a list of version dicts: version,
+    size (in MB), released (released-on), and downloaded and current,
+    each "yes" if the device answers GP_CATALOG_YES, else "no". None if
+    the answer holds no <sw-updates> catalog; [] for an empty one."""
+    catalog = root.find(".//sw-updates")
+    if catalog is None:
+        return None
+    def flag(entry, name: str) -> str:
+        return "yes" if (entry.findtext(name) or "").strip().lower() == GP_CATALOG_YES else "no"
+    return [{
+        "version":    entry.findtext("version") or "N/A",
+        "size":       entry.findtext("size") or "",
+        "released":   entry.findtext("released-on") or "",
+        "downloaded": flag(entry, "downloaded"),
+        "current":    flag(entry, "current"),
+    } for entry in catalog.findall("versions/entry")]
 
 
 def refresh_gp_client_software(hostname: str, api_key: str) -> bool:
@@ -1875,9 +1983,11 @@ def refresh_gp_client_software(hostname: str, api_key: str) -> bool:
 
 def get_gp_client_versions(hostname: str, api_key: str) -> list[dict] | None:
     """Return the GlobalProtect client software catalog (`info` — cached,
-    doesn't contact Palo Alto's update servers). Use
+    doesn't contact Palo Alto's update servers), as
+    _parse_gp_client_entries() reads it. Use
     refresh_gp_client_software() first to pull in newly-released
-    versions."""
+    versions. None, having said why, if the request fails or the answer
+    isn't a catalog."""
     params = {
         "type": "op",
         "cmd": "<request><global-protect-client><software><info></info></software></global-protect-client></request>",
@@ -1892,7 +2002,10 @@ def get_gp_client_versions(hostname: str, api_key: str) -> list[dict] | None:
         msg = response_msg(root)
         print(f"  [ERROR] API query failed: {msg}")
         return None
-    return _parse_gp_client_entries(root.findtext(".//result") or "")
+    versions = _parse_gp_client_entries(root)
+    if versions is None:
+        print(f"  [ERROR] No GlobalProtect client catalog in the answer (no <sw-updates>).")
+    return versions
 
 
 def download_gp_client_software(hostname: str, api_key: str, version: str) -> bool:
@@ -2992,16 +3105,21 @@ def wait_for_reboot(hostname: str, api_key: str, expected_version: str, sent_at:
     (classify_rejection(); the device is up) is renewed with the password,
     once, as everywhere else, and the wait goes on with the new key; a
     renewal that fails doesn't count towards MAX_CONSECUTIVE_AUTH_FAILURES
-    (password_fn_for()'s "confirm" function). Each check prints one line;
-    what the requests print
-    is shown under --debug, or when a key expired or was renewed. True once
-    the device is back on expected_version; False, with why, when it came
-    back on another version or the wait ran out."""
+    (password_fn_for()'s "confirm" function). Each state the checks see
+    (no answer on port 443; the port open but no answer from the API; still
+    answering on the old version) gets one progress line (progress_line()),
+    with a dot per further check in that state; under --debug each check
+    prints its own line, with the time since the reboot. What the requests
+    print is shown under --debug, or when a key expired or was renewed. True
+    once the device is back on expected_version, saying how long after the
+    reboot; False, with why, when it came back on another version or the
+    wait ran out."""
     user, _, path = key_source(hostname, username, get_password)
     _key_sources[hostname] = (user, password_fn_for(get_password, "confirm"), path)
     while True:
         elapsed = (datetime.datetime.now(datetime.timezone.utc) - sent_at).total_seconds()
         if elapsed >= wait_seconds:
+            end_progress_line()
             print(f"  [ERROR] {hostname} isn't back on {expected_version} {format_wait(wait_seconds)} after the "
                   f"reboot (PANOS_YOLO_NEXT_HOTFIX_WAIT) — check the device.")
             return False
@@ -3010,21 +3128,29 @@ def wait_for_reboot(hostname: str, api_key: str, expected_version: str, sent_at:
         captured = io.StringIO()
         key_events_before = _key_events
         with contextlib.redirect_stdout(captured):
-            info = get_system_info(hostname, api_key) if check_host_reachable(hostname, timeout=5) else None
+            reachable = check_host_reachable(hostname, timeout=5)
+            info = get_system_info(hostname, api_key) if reachable else None
         if DEBUG or _key_events != key_events_before:
             print(captured.getvalue(), end="")
         uptime_seconds = parse_uptime(info["uptime"]) if info else None
         rebooted = uptime_seconds is not None and uptime_seconds < elapsed
+        if rebooted:
+            end_progress_line()
         if rebooted and info["sw-version"] == expected_version:
-            print(f"  [✓] {hostname} is back on {expected_version} ({int(elapsed // 60)} min {int(elapsed % 60)} s "
+            print(f"  [✓] {hostname} is back on {expected_version} ({format_duration(elapsed)} "
                   f"after the reboot was sent).")
             return True
         if rebooted:
             print(f"  [ERROR] {hostname} rebooted but came back on {info['sw-version']}, not {expected_version} — "
                   f"it may have reverted on boot; check the device.")
             return False
-        state = "not back yet" if info is None else f"still answering on {info['sw-version'] or '?'}, not rebooted yet"
-        print(f"  [*] ... {state} ({int(elapsed // 60)} min {int(elapsed % 60)} s)")
+        if info is not None:
+            state = f"still answering on {info['sw-version'] or '?'}, not rebooted yet"
+        elif reachable:
+            state = "not back yet: port 443 open, no answer from the API"
+        else:
+            state = "not back yet: no answer on port 443"
+        progress_line(state, f"  [*] ... {state}" + (f" ({format_duration(elapsed)})" if DEBUG else ""))
 
 
 def yolo_next_hotfix_device(args: argparse.Namespace, hostname: str, username: str, get_password,

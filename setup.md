@@ -282,6 +282,25 @@ downloaded version.
 ./panos-tool.py --refresh --download 12.1.5 <hostname>
 ```
 
+While the device works on the download, the script checks the job every
+few seconds and prints its progress. A check that finds the same
+percentage and status as the one before adds a dot to the line instead of
+printing a new one, and once the value changes the line ends with the
+time it lasted:
+
+```
+  [*] ... 97% (status: ACT)
+  [*] ... 99% (status: ACT) ...................... (1m 55s)
+  [*] ... loading into software manager (status: ACT)
+  [✓] PAN-OS 12.1.5 downloaded successfully.
+```
+
+Installs and GlobalProtect client downloads and activations show their
+progress the same way. A line holds at most 60 dots; then it ends with the
+time so far and goes on in a new one, marked `still`. With `--debug`, where
+every check also prints its request and response, each check prints a line
+of its own.
+
 ### Refreshing the software list
 
 ```bash
@@ -476,8 +495,13 @@ confirmation question. Per device, one device at a time:
    up) is renewed with the password, as anywhere else, and the wait goes on
    with the new key; a renewal that fails there doesn't count towards the
    stop after three rejected logins (the device then fails when the wait
-   runs out). The checks' own lines show with `--debug`, or when a key
-   expired or was renewed.
+   runs out). The wait prints one line per state it sees (`still answering
+   on <version>, not rebooted yet`, `not back yet: no answer on port 443`,
+   `not back yet: port 443 open, no answer from the API`), with a dot for
+   each further check in that state and, once the state changes, the time
+   it lasted; the line for the device being back says how long after the
+   reboot. With `--debug` each check prints a line of its own. The checks'
+   own lines show with `--debug`, or when a key expired or was renewed.
 7. Then the next device.
 
 Each device is handled under the per-device lock that `--automatic` and
